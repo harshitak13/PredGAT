@@ -1,0 +1,85 @@
+env:
+  type: sumo
+  name: 4x4
+  sumocfg: "../envs/4x4/4x4.sumocfg"
+  num_intersections: 16
+  step_length: 1.0
+  action_interval: 10
+  yellow_time: 3
+  min_green_time: 10
+  q_max: 30
+  max_steps_per_episode: 3600
+
+training:
+  episodes: 200
+  learning_start: 500
+  llm_warmup_episodes: 50
+  batch_size: 64
+  replay_buffer_size: 50000
+  dyna_buffer_size: 50000
+  target_update_freq: 100
+  world_model_update_freq: 10   # kept for backward compat; WM now trains every step
+  save_freq_episodes: 20
+  lr_gat_dqn: 1.0e-3
+  lr_world_model: 5.0e-4
+  gamma: 0.95
+  epsilon_start: 1.0
+  epsilon_end: 0.05
+  epsilon_decay_episodes: 60    # reduced from 100 so policy is greedy sooner
+  beta_real_start: 1.0
+  beta_real_end: 0.7
+  beta_anneal_fraction: 0.3
+  wm_loss_threshold: 100.0      # realistic: WM loss in practice is ~280-450; 100 allows PredGAT to activate once WM has partially converged
+  # Prioritised Experience Replay (Fix 5)
+  per_alpha: 0.6                # priority exponent (0=uniform, 1=full priority)
+  per_beta_start: 0.4           # IS-correction exponent start
+  per_beta_end: 1.0             # IS-correction exponent end (annealed to this)
+  # Composite score baselines — measured from fixed-cycle runs (seeds 42-46, 10 eps each)
+  baseline_ql: 0.171
+  baseline_delay: 1.412
+  baseline_throughput: 4.416
+
+model:
+  gat_heads: 4
+  gat_hidden_dim: 64
+  gat_layers: 2
+  world_model_ensemble_size: 5
+  world_model_hidden_dim: 128
+  world_model_layers: 3
+  K_rollout: 5
+
+predgat:
+  lambda_var: 0.8
+  lambda_viol: 1.5
+  beta_decay: 0.3
+  lambda_ev_pred: 3.0
+  lambda_ped_pred: 1.0
+  lambda_transit_pred: 0.8
+  lambda_event_pred: 1.3
+  T_ped_max: 90.0
+  T_transit_max: 120.0
+  kappa: 0.85
+
+citygat:
+  lambda_civic: 1.2
+  lambda_ev_hard: 1000000.0
+  ev_hard_trigger_eta_steps: 2
+  phi_clear: 0.25
+  phi_event: 0.2
+  phi_ped: 0.15
+  eta_clear: 0.3
+  q_clear_thresh_fraction: 0.2
+  incident_radius: 400.0
+  event_radius: 1600.0
+
+safegat:
+  lambda_u: 2.0
+  lambda_a: 1.5
+  lambda_q: 1.0
+  lambda_w: 0.5
+  lambda_s: 1.0
+  tau_c: 0.05
+  tau_q: 3.0
+  alpha_ema: 0.05
+  K_budget: 3
+  llm_timeout_ms: 500

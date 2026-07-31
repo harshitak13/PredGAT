@@ -1,0 +1,9 @@
+configs/secrets.yaml
+logs/
+results/
+__pycache__/
+*.pyc
+*.pt
+*.pth
+.env
+commands.txt
