@@ -6,39 +6,47 @@ api:
   base_url: https://api.groq.com/openai/v1
   api_key_env: GROQ_API_KEY
   api_key_file: configs/secrets.yaml
+  concurrency_limit: 3
+  rate_limit_interval_sec: 2.2  # default: ~27 RPM per key; overridden per backend below
 
 backends:
   llama_3_1_8b:
     model_id: llama-3.1-8b-instant
     enabled: true
-    max_tokens: 512
+    max_tokens: 150
     temperature: 0.0
-    timeout_ms: 500
+    timeout_ms: 1500
+    rate_limit_interval_sec: 2.2   # 8b: high RPM, ~27 RPM per key is safe
 
   llama_3_3_70b:
     model_id: llama-3.3-70b-versatile
     enabled: true
-    max_tokens: 512
+    max_tokens: 150
     temperature: 0.0
-    timeout_ms: 500
+    timeout_ms: 3000
+    rate_limit_interval_sec: 6.0   # 70b: lower RPM, ~10 RPM per key
 
   gpt_oss_20b:
     model_id: openai/gpt-oss-20b
     enabled: true
-    max_tokens: 512
+    max_tokens: 150
     temperature: 0.0
-    timeout_ms: 500
+    timeout_ms: 2000
+    rate_limit_interval_sec: 6.0   # conservative for preview models
 
   qwen3_32b:
     model_id: qwen/qwen3.6-27b
     enabled: true
-    max_tokens: 512
+    max_tokens: 150
     temperature: 0.0
-    timeout_ms: 500
+    timeout_ms: 8000               # raised: qwen thinking model is slower
+    rate_limit_interval_sec: 15.0  # qwen on Groq free tier: ~4 RPM per key
 
   gpt_oss_120b:
     model_id: openai/gpt-oss-120b
     enabled: true
-    max_tokens: 512
+    max_tokens: 150
     temperature: 0.0
-    timeout_ms: 500
+    timeout_ms: 5000
+    rate_limit_interval_sec: 12.0  # 120b: very low RPM
+

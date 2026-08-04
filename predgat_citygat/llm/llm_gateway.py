@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -123,6 +124,13 @@ class LLMGateway:
         # Round-robin index tracked per-gateway instance so concurrent calls
         # across intersections don't always hammer the same key.
         self._key_index: int = 0
+        self._semaphore: asyncio.Semaphore | None = None
+
+        # Rate-limiting per key: space out requests to satisfy RPM limits (e.g. 30 RPM = 2.0s interval)
+        self._rate_limit_interval: float = float(api.get("rate_limit_interval_sec", 2.0))
+        n_keys = len(self._keys)
+        self._last_use_time: list[float] = [0.0] * n_keys
+        self._key_locks: list[asyncio.Lock] = [asyncio.Lock() for _ in range(n_keys)]
 
     # ------------------------------------------------------------------
     # Public API
@@ -162,51 +170,103 @@ class LLMGateway:
             "max_tokens": int(backend.get("max_tokens", 512)),
         }
 
-        # Attempt every key in the rotation before giving up
-        n_keys = len(self._keys)
-        for attempt in range(n_keys):
-            key_idx = (self._key_index + attempt) % n_keys
-            api_key = self._keys[key_idx]
-            try:
-                result = await self._post(api_key, payload, timeout_ms, started)
-                if result is not None:
-                    # Advance the shared index so the next call starts from the
-                    # *next* key (round-robin load distribution).
-                    self._key_index = (key_idx + 1) % n_keys
-                    raw, latency_ms = result
-                    parsed, fallback_reason = parse_llm_decision(raw, legal_phases, rl_proposed_phase)
-                    return LLMDecision(
-                        decision=str(parsed["decision"]),
-                        final_phase=int(parsed["final_phase"]),
-                        trajectory_verdict=str(parsed["trajectory_verdict"]),
-                        dominant_scenario=str(parsed["dominant_scenario"]),
-                        prediction_confidence=str(parsed["prediction_confidence"]),
-                        trajectory_reason=str(parsed.get("trajectory_reason", "")),
-                        scenario_reason=str(parsed.get("scenario_reason", "")),
-                        temporal_note=parsed.get("temporal_note"),
-                        backend_id=backend_id,
-                        latency_ms=latency_ms,
-                        fallback_used=fallback_reason is not None,
-                        fallback_reason=fallback_reason,
-                    )
-                # result is None → rate-limited on this key; try the next
-                LOGGER.warning(
-                    "Groq key #%d rate-limited (attempt %d/%d) for backend %s; rotating.",
-                    key_idx,
-                    attempt + 1,
-                    n_keys,
-                    backend_id,
-                )
-            except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
-                LOGGER.debug("Key #%d timed out for %s: %s", key_idx, backend_id, exc)
-                return self._fallback(backend_id, rl_proposed_phase, started, "timeout")
-            except (KeyError, RuntimeError) as exc:
-                LOGGER.debug("Key #%d validation error for %s: %s", key_idx, backend_id, exc)
-                return self._fallback(backend_id, rl_proposed_phase, started, "validation_error")
+        # Initialize semaphore lazily on the first call
+        if self._semaphore is None:
+            api = self.config.get("api", {})
+            limit = int(api.get("concurrency_limit", 3))
+            self._semaphore = asyncio.Semaphore(limit)
 
-        # All keys rate-limited
-        LOGGER.warning("All %d Groq keys rate-limited for backend %s; using RL fallback.", n_keys, backend_id)
-        return self._fallback(backend_id, rl_proposed_phase, started, "rate_limit_all_keys")
+        # Per-backend rate limit interval overrides the global default.
+        # Heavy models (e.g. qwen3_32b) have much lower Groq RPM limits.
+        rate_interval = float(
+            backend.get("rate_limit_interval_sec", self._rate_limit_interval)
+        )
+
+        n_keys = len(self._keys)
+        # Pre-allocate starting key index for this request to avoid collision in concurrent calls
+        start_key_index = self._key_index
+        self._key_index = (self._key_index + 1) % n_keys
+
+        async with self._semaphore:
+            last_reason = "rate_limit_all_keys"
+            for pass_idx in range(2):
+                for attempt in range(n_keys):
+                    key_idx = (start_key_index + attempt) % n_keys
+                    api_key = self._keys[key_idx]
+                    
+                    # Space out requests per key to satisfy RPM rate limits
+                    async with self._key_locks[key_idx]:
+                        now = time.perf_counter()
+                        earliest_time = self._last_use_time[key_idx] + rate_interval
+                        target_time = max(earliest_time, now)
+                        self._last_use_time[key_idx] = target_time
+                    
+                    sleep_time = target_time - now
+                    if sleep_time > 0:
+                        await asyncio.sleep(sleep_time)
+
+
+                    try:
+                        result = await self._post(api_key, payload, timeout_ms, started)
+                        if result is not None:
+                            # Advance the shared index so the next call starts from the
+                            # *next* key (round-robin load distribution).
+                            self._key_index = (key_idx + 1) % n_keys
+                            raw, latency_ms = result
+                            parsed, fallback_reason = parse_llm_decision(raw, legal_phases, rl_proposed_phase)
+                            return LLMDecision(
+                                decision=str(parsed["decision"]),
+                                final_phase=int(parsed["final_phase"]),
+                                trajectory_verdict=str(parsed["trajectory_verdict"]),
+                                dominant_scenario=str(parsed["dominant_scenario"]),
+                                prediction_confidence=str(parsed["prediction_confidence"]),
+                                trajectory_reason=str(parsed.get("trajectory_reason", "")),
+                                scenario_reason=str(parsed.get("scenario_reason", "")),
+                                temporal_note=parsed.get("temporal_note"),
+                                backend_id=backend_id,
+                                latency_ms=latency_ms,
+                                fallback_used=fallback_reason is not None,
+                                fallback_reason=fallback_reason,
+                            )
+                        # result is None → rate-limited on this key; sleep slightly and try the next
+                        LOGGER.warning(
+                            "Groq key #%d rate-limited (attempt %d/%d) for backend %s; rotating.",
+                            key_idx,
+                            attempt + 1,
+                            n_keys,
+                            backend_id,
+                        )
+                        last_reason = "rate_limit_all_keys"
+                        await asyncio.sleep(0.2 + random.uniform(0.05, 0.15))  # brief pause with jitter to spread out requests
+                    except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                        LOGGER.warning(
+                            "Groq key #%d timed out or failed (attempt %d/%d) for %s: %s; rotating.",
+                            key_idx,
+                            attempt + 1,
+                            n_keys,
+                            backend_id,
+                            exc,
+                        )
+                        last_reason = "timeout_or_client_error"
+                        await asyncio.sleep(0.1 + random.uniform(0.05, 0.15))  # brief pause with jitter
+                    except (KeyError, RuntimeError) as exc:
+                        LOGGER.warning(
+                            "Groq key #%d validation error (attempt %d/%d) for %s: %s; rotating.",
+                            key_idx,
+                            attempt + 1,
+                            n_keys,
+                            backend_id,
+                            exc,
+                        )
+                        last_reason = "validation_error"
+
+                if pass_idx == 0:
+                    LOGGER.warning("All %d Groq keys rate-limited/failed in first pass. Sleeping 1s before retry pass...", n_keys)
+                    await asyncio.sleep(1.0 + random.uniform(0.1, 0.3))
+
+            # All keys exhausted or failed
+            LOGGER.warning("All %d Groq keys exhausted/failed for backend %s after 2 passes; using RL fallback.", n_keys, backend_id)
+            return self._fallback(backend_id, rl_proposed_phase, started, last_reason)
 
     # ------------------------------------------------------------------
     # Private helpers
@@ -233,6 +293,7 @@ class LLMGateway:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
+            "Accept-Encoding": "gzip, deflate",
         }
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
